@@ -36,7 +36,15 @@ def _log_dir() -> Path:
 if sys.stdout is None or sys.stderr is None or (FROZEN and sys.platform == "darwin"):
     _dir = _log_dir()
     _dir.mkdir(parents=True, exist_ok=True)
-    _log = open(_dir / "bobmusic.log", "w", encoding="utf-8", buffering=1)
+    _path = _dir / "bobmusic.log"
+    # guarda o histórico entre aberturas; passou de 2 MB, vira bobmusic.old.log
+    try:
+        if _path.exists() and _path.stat().st_size > 2 * 1024 * 1024:
+            _path.replace(_dir / "bobmusic.old.log")
+    except OSError:
+        pass
+    _log = open(_path, "a", encoding="utf-8", buffering=1)
+    _log.write(f"\n===== Bob Music aberto em {time.strftime('%Y-%m-%d %H:%M:%S')} =====\n")
     sys.stdout = sys.stdout or _log
     sys.stderr = sys.stderr or _log
     if FROZEN and sys.platform == "darwin":

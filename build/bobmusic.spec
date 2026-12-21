@@ -71,8 +71,8 @@ if IS_MAC:
         bundle_identifier="com.bobmusic.app",
         info_plist={
             "CFBundleDisplayName": "Bob Music",
-            "CFBundleShortVersionString": "1.1.0",
-            "CFBundleVersion": "1.1.0",
+            "CFBundleShortVersionString": "1.2.0",
+            "CFBundleVersion": "1.2.0",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "11.0",
         },

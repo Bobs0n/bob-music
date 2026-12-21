@@ -25,7 +25,7 @@ Precisa de Python 3.12 e do ffmpeg no PATH (os dois já estão instalados nesta 
 
 Os instaladores já incluem tudo (Python, dependências e ffmpeg). Quem instala não precisa de mais nada.
 
-**Windows**: `build\installer\BobMusic-Setup-1.1.0-Windows.exe` (~100 MB).
+**Windows**: `build\installer\BobMusic-Setup-1.2.0-Windows.exe` (~100 MB).
 - Instala sem pedir administrador.
 - Cria os atalhos no Menu Iniciar e, se você marcar a opção, na Área de Trabalho.
 - Desinstala por Configurações > Aplicativos.

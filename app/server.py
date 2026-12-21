@@ -184,6 +184,62 @@ class Job:
         }
 
 
+MAX_ATTEMPTS = 3
+
+
+def friendly_error(raw: str) -> str:
+    """Troca o erro técnico do spotDL/yt-dlp por uma frase que dá para entender."""
+    if "LookupError" in raw or "No results found" in raw:
+        return "Não achei essa música no YouTube (nem com a busca alternativa)."
+    if "AudioProviderError" in raw or "YT-DLP" in raw:
+        return ("O YouTube recusou o download depois de 3 tentativas. "
+                "Espere alguns minutos e clique em tentar de novo.")
+    if "FFmpeg" in raw or "ffmpeg" in raw:
+        return "Falha ao converter o áudio (ffmpeg)."
+    if "MetadataError" in raw:
+        return "Baixou, mas não consegui gravar capa/tags."
+    return raw[:300]
+
+
+# --------------------------------------------------------------------------- #
+# Deno: o yt-dlp precisa dele para resolver os desafios do YouTube; sem ele
+# alguns downloads falham de vez em quando ("YT-DLP download error").
+# --------------------------------------------------------------------------- #
+DENO_STATE: Dict[str, Any] = {"status": "pending", "path": None, "error": None}
+
+
+def _use_deno(path: Path) -> None:
+    folder = str(path.parent)
+    if folder not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = folder + os.pathsep + os.environ.get("PATH", "")
+    DENO_STATE.update(status="ok", path=str(path))
+    WORKER.settings_dirty = True  # recria o Downloader já enxergando o Deno
+
+
+def ensure_deno() -> None:
+    """Deno embutido > instalado no PC > baixado pelo spotDL (uma vez, ~40 MB)."""
+    from spotdl.utils.deno import DenoError, download_deno, get_deno_path
+
+    exe = "deno.exe" if sys.platform == "win32" else "deno"
+    for base in (Path(getattr(sys, "_MEIPASS", APP_DIR.parent)), Path(sys.executable).parent):
+        bundled = base / "deno" / exe
+        if bundled.is_file():
+            _use_deno(bundled)
+            return
+    found = get_deno_path()
+    if found:
+        _use_deno(found)
+        return
+    DENO_STATE["status"] = "downloading"
+    logger.info("Deno não encontrado, baixando (só na primeira vez)...")
+    try:
+        _use_deno(download_deno())
+        logger.info("Deno pronto: %s", DENO_STATE["path"])
+    except (DenoError, OSError) as exc:
+        DENO_STATE.update(status="missing", error=str(exc))
+        logger.warning("Não consegui baixar o Deno: %s", exc)
+
+
 MESSAGES_PT = {
     "Getting lyrics": "Buscando letra",
     "Searching for song": "Procurando áudio",
@@ -284,6 +340,12 @@ class DownloadWorker(threading.Thread):
                 job.status, job.message, job.progress = "running", "Lendo metadados", 5
                 self.current = job
             try:
+                # na 1ª vez o Deno ainda está sendo baixado: espera até 2 min
+                for _ in range(240):
+                    if DENO_STATE["status"] in ("ok", "missing"):
+                        break
+                    job.message = "Preparando o app (só na primeira vez)"
+                    time.sleep(0.5)
                 if job.mode:
                     self._download_youtube(job)
                     continue
@@ -294,11 +356,7 @@ class DownloadWorker(threading.Thread):
                     song = Song.from_url(job.url)
                 job.title, job.artist = song.name, ", ".join(song.artists)
                 job.cover = job.cover or song.cover_url
-                downloader.progress_handler.set_song_count(1)
-                _, path = downloader.download_song(song)
-                if path is None:
-                    err = downloader.errors[-1] if downloader.errors else "Áudio não encontrado"
-                    raise RuntimeError(err)
+                path = self._download_song_with_retries(job, downloader, song)
                 job.path = str(Path(path).resolve())
                 skipped = job.message == MESSAGES_PT["Skipped"]
                 job.status = "skipped" if skipped else "done"
@@ -306,9 +364,45 @@ class DownloadWorker(threading.Thread):
                 job.progress = 100
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Falha ao baixar %s", job.url)
-                job.status, job.message, job.error = "error", "Erro", str(exc)[:300]
+                job.status, job.message, job.error = "error", "Erro", friendly_error(str(exc))
             finally:
                 self.current = None
+
+    def _download_song_with_retries(self, job: Job, downloader: Downloader, song: Song) -> str:
+        """
+        Baixa uma música do Spotify/Apple tentando de novo quando dá errado:
+        - "No results found": plano B, busca própria no YouTube por nome + duração
+        - erro do yt-dlp (YouTube recusou): espera e tenta de novo; na última
+          tentativa usa o plano B para pegar outro vídeo da mesma música
+        """
+        tried_fallback = False
+        last_error = "Áudio não encontrado"
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            downloader.errors.clear()
+            downloader.progress_handler.set_song_count(1)
+            _, path = downloader.download_song(song)
+            if path is not None:
+                return str(path)
+            last_error = downloader.errors[-1] if downloader.errors else last_error
+            not_found = "LookupError" in last_error or "No results found" in last_error
+            provider_error = "AudioProviderError" in last_error or "YT-DLP" in last_error
+            logger.warning("Tentativa %s/%s falhou para %s: %s",
+                           attempt, MAX_ATTEMPTS, song.display_name, last_error)
+            if not (not_found or provider_error) or attempt == MAX_ATTEMPTS:
+                break
+            if not_found or (attempt == MAX_ATTEMPTS - 1 and not tried_fallback):
+                if tried_fallback:
+                    break
+                tried_fallback = True
+                job.message, job.progress = "Procurando em outro lugar", 10
+                url = youtube.find_match(song.name, song.artists, int(song.duration or 0))
+                if not url:
+                    break
+                song.download_url = url
+                continue
+            job.message = f"YouTube recusou, tentando de novo ({attempt + 1}/{MAX_ATTEMPTS})"
+            time.sleep(4 * attempt)
+        raise RuntimeError(last_error)
 
     def _download_youtube(self, job: Job) -> None:
         def on_progress(progress: int, message: str) -> None:
@@ -316,10 +410,20 @@ class DownloadWorker(threading.Thread):
             job.message = message
 
         ffmpeg = find_ffmpeg()
-        result = youtube.download(
-            job.url, job.mode or "audio", job.quality, SETTINGS,
-            None if ffmpeg == "ffmpeg" else ffmpeg, on_progress,
-        )
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                result = youtube.download(
+                    job.url, job.mode or "audio", job.quality, SETTINGS,
+                    None if ffmpeg == "ffmpeg" else ffmpeg, on_progress,
+                )
+                break
+            except youtube.YouTubeError as exc:
+                permanent = any(w in str(exc) for w in ("privado", "indisponível", "idade", "ao vivo", "playlist"))
+                if permanent or attempt == MAX_ATTEMPTS:
+                    raise
+                logger.warning("Tentativa %s/%s falhou para %s: %s", attempt, MAX_ATTEMPTS, job.url, exc)
+                job.message = f"YouTube recusou, tentando de novo ({attempt + 1}/{MAX_ATTEMPTS})"
+                time.sleep(4 * attempt)
         job.path = result["path"]
         job.title = job.title or result["title"]
         job.artist = job.artist or result["artist"]
@@ -414,9 +518,17 @@ app = FastAPI(title="Bob Music")
 
 @app.on_event("startup")
 def _startup() -> None:
+    # o motivo real de "YT-DLP download error" só aparece no nível DEBUG do spotDL
+    logging.getLogger("spotdl.providers.audio.base").setLevel(logging.DEBUG)
     init_spotify()
+    threading.Thread(target=ensure_deno, daemon=True, name="deno").start()
     if not WORKER.is_alive():
         WORKER.start()
+
+
+@app.get("/api/status")
+def api_status() -> Dict[str, Any]:
+    return {"deno": DENO_STATE["status"], "ffmpeg": find_ffmpeg()}
 
 
 class SearchResult(BaseModel):
@@ -468,6 +580,13 @@ def api_search(q: str, source: str = "spotify") -> Dict[str, Any]:
         raise
     except Exception as exc:  # noqa: BLE001
         logger.exception("Erro na busca")
+        if "not available or not accessible" in str(exc):
+            raise HTTPException(
+                404,
+                "Não consegui abrir essa playlist. Ela precisa ser pública; playlists "
+                "automáticas do Spotify (Daily Mix, Descobertas da Semana, Radar...) "
+                "não funcionam. Dica: copie as músicas para uma playlist sua.",
+            ) from exc
         raise HTTPException(502, f"Não consegui falar com o Spotify: {exc}") from exc
 
 

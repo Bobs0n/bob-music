@@ -106,6 +106,46 @@ def search(term: str, limit: int = 25) -> List[Dict[str, Any]]:
     return [d for d in (_entry_dict(e) for e in info.get("entries") or [] if e) if d]
 
 
+def find_match(title: str, artists: List[str], duration: int) -> Optional[str]:
+    """
+    Plano B quando o spotDL não acha a música: busca no YouTube e escolhe o
+    vídeo com nome parecido e duração próxima. Devolve a URL ou None.
+    """
+    from rapidfuzz import fuzz
+
+    artist = artists[0] if artists else ""
+    wanted = f"{artist} {title}".lower()
+    tolerance = max(10, int(duration * 0.06)) if duration else 0
+    best, best_score = None, 0.0
+    seen = set()
+    for query in (f"{artist} {title}", f"{' '.join(artists)} {title} audio"):
+        try:
+            entries = _extract(f"ytsearch10:{query}").get("entries") or []
+        except YouTubeError:
+            continue
+        for e in entries:
+            if not e or not e.get("id") or e["id"] in seen or e.get("ie_key") not in (None, "Youtube"):
+                continue
+            seen.add(e["id"])
+            got = f"{e.get('channel') or e.get('uploader') or ''} {e.get('title') or ''}".lower()
+            score = fuzz.token_set_ratio(wanted, got)
+            if score < 70:
+                continue
+            if duration and e.get("duration"):
+                diff = abs(int(e["duration"]) - duration)
+                if diff > tolerance:
+                    continue
+                score -= diff * 0.5
+            if score > best_score:
+                best, best_score = e["id"], score
+        if best and best_score >= 85:
+            break
+    if best:
+        logger.info("Plano B achou %s - %s: %s (nota %.0f)", artist, title, best, best_score)
+        return f"https://www.youtube.com/watch?v={best}"
+    return None
+
+
 def resolve(url: str) -> Dict[str, Any]:
     is_playlist_page = "/playlist?" in url
     info = _extract(url, noplaylist=not is_playlist_page)
